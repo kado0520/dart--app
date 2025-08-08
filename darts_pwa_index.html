@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>ダーツ記録 PWA (試作)</title>
+  <meta name="description" content="ダーツ記録アプリ（PWA） - 直近30ゲーム平均・日別平均グラフ" />
+  <!-- manifest (generated inline later) -->
+  <link rel="manifest" href="manifest.json">
+  <!-- Libraries (CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/dexie@3.2.2/dist/dexie.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.3.0/dist/chart.umd.min.js"></script>
+  <style>
+    :root{--bg:#0f172a;--card:#0b1220;--accent:#60a5fa;--muted:#94a3b8;--glass:rgba(255,255,255,0.03)}
+    *{box-sizing:border-box}
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; margin:0; background:linear-gradient(180deg,#071029,#081224); color:#e6eef8; min-height:100vh}
+    header{padding:14px 16px;display:flex;align-items:center;gap:12px}
+    h1{font-size:18px;margin:0}
+    nav{display:flex;gap:8px;margin-left:auto}
+    button.compact{background:transparent;border:1px solid var(--glass);padding:6px 10px;border-radius:8px;color:var(--muted)}
+    main{padding:12px}
+    .card{background:linear-gradient(180deg,rgba(255,255,255,0.025),rgba(255,255,255,0.01));padding:12px;border-radius:12px;margin-bottom:12px;box-shadow:0 6px 18px rgba(2,6,23,0.6)}
+    .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    label{display:block;font-size:13px;color:var(--muted);margin-bottom:6px}
+    input,select{width:100%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.03);background:#071226;color:inherit}
+    .actions{display:flex;gap:8px;margin-top:8px}
+    .btn{background:var(--accent);border:none;padding:8px 12px;border-radius:10px;color:#032048;font-weight:600}
+    table{width:100%;border-collapse:collapse}
+    td,th{padding:8px;border-bottom:1px dashed rgba(255,255,255,0.03);font-size:14px}
+    .muted{color:var(--muted);font-size:13px}
+    .center{text-align:center}
+    footer{padding:12px;color:var(--muted);font-size:13px}
+    @media(max-width:720px){.grid{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ダーツ記録 (PWA 試作)</h1>
+    <nav>
+      <button class="compact" onclick="go('#/')">ホーム</button>
+      <button class="compact" onclick="go('#/add')">記録入力</button>
+      <button class="compact" onclick="go('#/stats')">成長グラフ</button>
+      <button class="compact" onclick="go('#/all')">全試合</button>
+    </nav>
+  </header>
+  <main id="app">
+    <!-- views injected here -->
+  </main>
+  <footer class="center">ローカル保存：ブラウザ内 IndexedDB（Dexie.js）。バックアップはエクスポート推奨。</footer>
+
+  <!-- service worker source (registered as blob) -->
+  <script id="sw" type="text/plain">
+    const CACHE_NAME = 'darts-pwa-v1';
+    const assets = [
+      '/',
+    ];
+    self.addEventListener('install', ev => {
+      self.skipWaiting();
+      ev.waitUntil(
+        caches.open(CACHE_NAME).then(c => c.addAll(assets)).catch(()=>{})
+      );
+    });
+    self.addEventListener('activate', ev => {
+      ev.waitUntil(self.clients.claim());
+    });
+    self.addEventListener('fetch', ev => {
+      // simple network-first for API-like calls, fallback to cache
+      ev.respondWith(
+        fetch(ev.request).catch(()=>caches.match(ev.request))
+      );
+    });
+  </script>
+
+  <script>
+  // -----------------------
+  // Simple single-file PWA app (vanilla JS)
+  // - storage: Dexie (IndexedDB)
+  // - chart: Chart.js
+  // - routing: hash-based
+  // -----------------------
+
+  // generate service worker from the #sw script so user can run without extra files
+  (async function registerSWFromInline(){
+    if('serviceWorker' in navigator){
+      try{
+        const code = document.getElementById('sw').textContent;
+        const blob = new Blob([code],{type:'application/javascript'});
+        const swUrl = URL.createObjectURL(blob);
+        await navigator.serviceWorker.register(swUrl);
+        console.log('SW registered (blob)');
+      }catch(e){console.warn('SW register failed',e)}
+    }
+  })();
+
+  // manifest generation (for PWA install) - inject manifest.json dynamically
+  (function generateManifest(){
+    const manifest = {
+      name: 'ダーツ記録 (PWA)',
+      short_name: 'DartsRec',
+      start_url: './',
+      display: 'standalone',
+      background_color:'#071029',
+      theme_color:'#0b1220',
+      icons:[{src:'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22384%22 height=%22384%22 viewBox=%220 0 24 24%22%3E%3Ccircle cx=%2212%22 cy=%2212%22 r=%2210%22 fill=%22%2360a5fa%22/%3E%3C/svg%3E',sizes:'384x384',type:'image/svg+xml'}]
+    };
+    const json = JSON.stringify(manifest);
+    const blob = new Blob([json],{type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const link = document.querySelector('link[rel=manifest]');
+    link.href = url;
+  })();
+
+  // -----------------------
+  // DB - Dexie
+  // -----------------------
+  const db = new Dexie('dartsdb');
+  db.version(1).stores({
+    games: '++id,date,type,stats' // date as string YYYY-MM-DD
+  });
+
+  // helper: format date to YYYY-MM-DD
+  function fmtDate(d){
+    const y=d.getFullYear(); const m=('0'+(d.getMonth()+1)).slice(-2); const day=('0'+d.getDate()).slice(-2);
+    return `${y}-${m}-${day}`;
+  }
+
+  // routing
+  function go(hash){ location.hash = hash; }
+  window.addEventListener('hashchange', render);
+  window.addEventListener('load', render);
+
+  // render views
+  async function render(){
+    const container = document.getElementById('app');
+    const route = location.hash.replace(/^#/, '') || '/';
+    if(route === '/' || route === ''){
+      container.innerHTML = await homeView();
+      attachHomeHandlers();
+    } else if(route.startsWith('/add')){
+      container.innerHTML = addView();
+      attachAddHandlers();
+    } else if(route.startsWith('/stats')){
+      container.innerHTML = statsView();
+      attachStatsHandlers();
+    } else if(route.startsWith('/all')){
+      container.innerHTML = await allView();
+      attachAllHandlers();
+    } else {
+      container.innerHTML = '<div class="card">Not found</div>';
+    }
+  }
+
+  // ---------- Views ----------
+  async function homeView(){
+    // compute recent 30 averages for each type
+    const avg01 = await recentAvg('01');
+    const avgCR = await recentAvg('CR');
+    return `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <div>
+            <div class="muted">直近30ゲーム平均 (01)</div>
+            <div style="font-size:22px;font-weight:700">${avg01 !== null ? avg01.toFixed(2) : '—'}</div>
+          </div>
+          <div>
+            <div class="muted">直近30ゲーム平均 (CR)</div>
+            <div style="font-size:22px;font-weight:700">${avgCR !== null ? avgCR.toFixed(2) : '—'}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card grid">
+        <div>
+          <label>日付で検索</label>
+          <input id="home-date" type="date" value="${fmtDate(new Date())}">
+        </div>
+        <div style="align-self:end">
+          <div class="actions">
+            <button class="btn" id="go-date">その日の結果を見る</button>
+            <button class="btn" onclick="go('#/add')">記録を追加</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function addView(){
+    return `
+      <div class="card">
+        <label>日付</label>
+        <input id="inp-date" type="date" value="${fmtDate(new Date())}">
+        <label>ゲーム種別</label>
+        <select id="inp-type"><option value="01">01</option><option value="CR">CR</option></select>
+        <label>スタッツ（数値）</label>
+        <input id="inp-stats" type="number" step="0.01" placeholder="例: 78.2">
+        <div class="actions">
+          <button class="btn" id="save-game">保存</button>
+          <button class="btn" onclick="go('#/')">戻る</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function statsView(){
+    return `
+      <div class="card">
+        <canvas id="growthChart" width="800" height="300"></canvas>
+      </div>
+      <div class="card">
+        <div class="muted">説明: 日ごとの平均スタッツを点グラフ化。日付がない日は表示されません。</div>
+      </div>
+    `;
+  }
+
+  async function allView(){
+    const all = await db.games.orderBy('date').reverse().toArray();
+    const rows = all.map(g=>`<tr><td>${g.date}</td><td>${g.type}</td><td>${Number(g.stats).toFixed(2)}</td><td style="text-align:right"><button data-id="${g.id}" class="compact">削除</button></td></tr>`).join('');
+    return `
+      <div class="card">
+        <table>
+          <thead><tr><th>日付</th><th>種別</th><th>スタッツ</th><th></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <div style="margin-top:8px" class="muted">合計 ${all.length} ゲーム</div>
+      </div>
+    `;
+  }
+
+  // ---------- Handlers ----------
+  function attachHomeHandlers(){
+    document.getElementById('go-date').addEventListener('click', ()=>{
+      const d = document.getElementById('home-date').value;
+      if(!d) return alert('日付を選択してください');
+      // show results by navigating to /all with query param
+      location.hash = '#/all?date='+d;
+      render();
+    });
+  }
+
+  function attachAddHandlers(){
+    document.getElementById('save-game').addEventListener('click', async ()=>{
+      const date = document.getElementById('inp-date').value;
+      const type = document.getElementById('inp-type').value;
+      const stats = Number(document.getElementById('inp-stats').value);
+      if(!date || isNaN(stats)) return alert('日付とスタッツを正しく入力してください');
+      await db.games.add({date,type,stats});
+      alert('保存しました');
+      go('#/');
+      render();
+    });
+  }
+
+  function attachStatsHandlers(){
+    // compute day-wise averages and render chart
+    (async ()=>{
+      const rows = await db.games.orderBy('date').toArray();
+      if(rows.length === 0){
+        document.getElementById('growthChart').getContext('2d').clearRect(0,0,800,300);
+        document.getElementById('growthChart').insertAdjacentHTML('afterend','<div class="muted">データがありません。記録を追加してください。</div>');
+        return;
+      }
+      // group by date
+      const map = new Map();
+      for(const r of rows){
+        if(!map.has(r.date)) map.set(r.date,[]);
+        map.get(r.date).push(r.stats);
+      }
+      const labels = Array.from(map.keys()).sort();
+      const avgs = labels.map(d=>{
+        const arr=map.get(d);
+        return arr.reduce((s,x)=>s+x,0)/arr.length;
+      });
+      const ctx = document.getElementById('growthChart').getContext('2d');
+      // destroy existing chart instance if present
+      if(window._growthChart) window._growthChart.destroy();
+      window._growthChart = new Chart(ctx,{
+        type:'line',
+        data:{labels, datasets:[{label:'日ごとの平均', data:avgs, fill:false, tension:0.3, pointRadius:5}]},
+        options:{scales:{x:{ticks:{maxRotation:45,minRotation:0}}}}
+      });
+    })();
+  }
+
+  function attachAllHandlers(){
+    // check if a date query param was provided
+    const hash = location.hash || '';
+    const match = hash.match(/date=([0-9\-]+)/);
+    if(match){
+      const date = match[1];
+      // filter table rows to that date only
+      (async ()=>{
+        const arr = await db.games.where('date').equals(date).toArray();
+        const container = document.getElementById('app');
+        container.innerHTML = `\n          <div class="card">\n            <div class="muted">日付: ${date}</div>\n            <table>\n              <thead><tr><th>日付</th><th>種別</th><th>スタッツ</th><th></th></tr></thead>\n              <tbody>${arr.map(g=>`<tr><td>${g.date}</td><td>${g.type}</td><td>${Number(g.stats).toFixed(2)}</td><td style="text-align:right"><button data-id="${g.id}" class="compact">削除</button></td></tr>`).join('')}</tbody>\n            </table>\n            <div style="margin-top:8px" class="muted">合計 ${arr.length} ゲーム</div>\n            <div style="margin-top:8px"><button class="btn" onclick="go('#/')">戻る</button></div>\n          </div>\n        `;
+        attachAllHandlers();
+      })();
+      return;
+    }
+
+    // attach delete listeners
+    document.querySelectorAll('button[data-id]').forEach(btn=>{
+      btn.addEventListener('click', async ()=>{
+        const id = Number(btn.getAttribute('data-id'));
+        if(!confirm('この記録を削除しますか？')) return;
+        await db.games.delete(id);
+        render();
+      });
+    });
+
+  }
+
+  // ---------- Helpers: recentAvg ----------
+  async function recentAvg(type){
+    // get latest 30 of given type ordered by id desc (or date)
+    const arr = await db.games.where('type').equals(type).reverse().sortBy('id');
+    // reverse().sortBy('id') may not be ideal; better to query and then slice
+    // simpler: get all of type ordered by id desc
+    const ordered = await db.games.where('type').equals(type).reverse().toArray();
+    if(ordered.length === 0) return null;
+    const slice = ordered.slice(0,30);
+    const sum = slice.reduce((s,x)=>s+Number(x.stats),0);
+    return sum / slice.length;
+  }
+
+  // expose db export/import for backup
+  window.exportJSON = async function(){
+    const all = await db.games.toArray();
+    const blob = new Blob([JSON.stringify(all,null,2)],{type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download='darts_backup.json'; a.click(); URL.revokeObjectURL(url);
+  }
+  window.importJSON = async function(file){
+    const txt = await file.text();
+    const arr = JSON.parse(txt);
+    if(!Array.isArray(arr)) return alert('不正なファイル');
+    for(const item of arr){
+      // basic validation
+      if(!item.date || !item.type || item.stats===undefined) continue;
+      // add as new record (do not preserve old id)
+      await db.games.add({date:item.date,type:item.type,stats:item.stats});
+    }
+    alert('インポート完了');
+    render();
+  }
+
+  // small UI: add export/import buttons to footer
+  (function addBackupControls(){
+    const f = document.querySelector('footer');
+    const html = ` <div style="margin-top:8px;display:flex;gap:8px;justify-content:center"><button class="compact" onclick="exportJSON()">バックアップ保存（JSON）</button><label class="compact" style=\"padding:6px;border-radius:8px;cursor:pointer\">インポート<input id=\"filein\" type=\"file\" accept=\"application/json\" style=\"display:none\"></label></div>`;
+    f.insertAdjacentHTML('beforeend', html);
+    document.getElementById('filein').addEventListener('change', e=>{
+      const file = e.target.files[0]; if(file) importJSON(file);
+    });
+  })();
+
+  </script>
+</body>
+</html>
